@@ -13,6 +13,7 @@ from renderer.helpers import (
     fit_cover,
     hex_to_rgb,
     load_font,
+    safe_alpha_composite,
     wrap_text,
 )
 
@@ -66,17 +67,17 @@ def _draw_logo_or_title(
     if logo_img is not None:
         clean_logo = ensure_light_logo(logo_img)
         lw, lh = clean_logo.size
-        scale = min(max_w / lw, max_h / lh)
-        new_w = max(1, int(round(lw * scale)))
-        new_h = max(1, int(round(lh * scale)))
-        resized = clean_logo.resize((new_w, new_h), Image.Resampling.LANCZOS)
-        shadowed = add_drop_shadow(resized, offset=(0, 6), blur=12, opacity=170)
-        # Center vertically inside logo box while left-aligned.
-        pad_x = (shadowed.width - new_w) // 2
-        pad_y = (shadowed.height - new_h) // 2
-        pos_y = y_top + max(0, (max_h - new_h) // 2) - pad_y
-        canvas.alpha_composite(shadowed, (x - pad_x, pos_y))
-        return y_top + max_h
+        if lw > 0 and lh > 0:
+            scale = min(max_w / lw, max_h / lh)
+            new_w = max(1, int(round(lw * scale)))
+            new_h = max(1, int(round(lh * scale)))
+            resized = clean_logo.resize((new_w, new_h), Image.Resampling.LANCZOS)
+            shadowed = add_drop_shadow(resized, offset=(0, 6), blur=12, opacity=170)
+            pad_x = (shadowed.width - new_w) // 2
+            pad_y = (shadowed.height - new_h) // 2
+            pos_y = y_top + max(0, (max_h - new_h) // 2) - pad_y
+            safe_alpha_composite(canvas, shadowed, (x - pad_x, pos_y))
+            return y_top + max_h
 
     # Fallback bold title typography when TMDB has no transparent PNG logo.
     title_text = (anime.get("title") or "Unknown Anime").upper()
@@ -118,7 +119,7 @@ def _draw_metadata_bar(
         width=4,
     )
     bar = bar_2x.resize((width, height), Image.Resampling.LANCZOS)
-    canvas.alpha_composite(bar, (x, y))
+    safe_alpha_composite(canvas, bar, (x, y))
 
     draw = ImageDraw.Draw(canvas)
     col_w = width / 4.0
@@ -177,7 +178,7 @@ def _draw_cta_button(
     gdraw = ImageDraw.Draw(glow)
     gdraw.rounded_rectangle((40, 40, 40 + width, 40 + height), radius=24, fill=(*accent_rgb, 80))
     glow = glow.filter(ImageFilter.GaussianBlur(24))
-    canvas.alpha_composite(glow, (x - 40, y - 34))
+    safe_alpha_composite(canvas, glow, (x - 40, y - 34))
 
     # Crisp 2x supersampled CTA gradient pill.
     btn_2x = Image.new("RGBA", (width * 2, height * 2), (0, 0, 0, 0))
@@ -197,7 +198,7 @@ def _draw_cta_button(
     mdraw.rounded_rectangle((0, 0, width * 2 - 1, height * 2 - 1), radius=44, fill=255)
     btn_2x.putalpha(mask_2x)
     btn = btn_2x.resize((width, height), Image.Resampling.LANCZOS)
-    canvas.alpha_composite(btn, (x, y))
+    safe_alpha_composite(canvas, btn, (x, y))
 
     draw = ImageDraw.Draw(canvas)
     cta_font = load_font("extrabold", 29)
@@ -255,7 +256,7 @@ def render_thumbnail(
         )
         px = 420 - tilted_poster.width // 2
         py = 548 - tilted_poster.height // 2
-        canvas.alpha_composite(tilted_poster, (px, py))
+        safe_alpha_composite(canvas, tilted_poster, (px, py))
 
     # Right side layout coordinates.
     right_x = 930

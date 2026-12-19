@@ -8,6 +8,7 @@ from config import Config
 
 TMDB_API_BASE = "https://api.themoviedb.org/3"
 TMDB_IMG_ORIGINAL = "https://image.tmdb.org/t/p/original"
+TMDB_IMG_W780 = "https://image.tmdb.org/t/p/w780"
 TMDB_IMG_W1280 = "https://image.tmdb.org/t/p/w1280"
 
 _LANG_NAMES = {
@@ -266,7 +267,7 @@ class TMDBClient:
             "tmdb_url": f"https://www.themoviedb.org/{media_type}/{tmdb_id}",
             "logo_url": logo_url,
             "backdrop_url": f"{TMDB_IMG_W1280}{backdrop_path}" if backdrop_path else None,
-            "tmdb_poster_url": f"{TMDB_IMG_ORIGINAL}{poster_path}" if poster_path else None,
+            "tmdb_poster_url": f"{TMDB_IMG_W780}{poster_path}" if poster_path else None,
             "tmdb_rating": tmdb_rating,
             "runtime": runtime,
             "language": language,

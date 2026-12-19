@@ -1,9 +1,13 @@
 import asyncio
+import gc
 import html
+import logging
 import time
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+logger = logging.getLogger("AnimeThumbnailBot.handlers")
 
 from config import Config
 from renderer.helpers import fetch_image
@@ -69,40 +73,46 @@ class AnimeBotApp:
 
     def build_post_caption(self, anime: Dict[str, Any], template: Dict[str, Any], lang: str, season_lbl: str) -> str:
         title = html.escape(anime.get("title") or "Unknown Anime")
-        romaji = anime.get("title_romaji") or ""
-        rating = anime.get("tmdb_rating") or anime.get("score_10") or "N/A"
-        runtime = anime.get("runtime") or anime.get("duration") or 24
-        year = anime.get("year") or "N/A"
-        status = anime.get("status") or "COMPLETED"
-        rated = anime.get("rated") or "TV-14"
-        studio = anime.get("studio") or "Unknown Studio"
-        episodes = anime.get("episodes") or "Ongoing"
-        genres = " • ".join(anime.get("genres") or ["Anime"][:4])
-        desc = (anime.get("description") or "")[:240].strip()
-        if len(anime.get("description") or "") > 240:
+        romaji = html.escape(anime.get("title_romaji") or "")
+        rating = html.escape(str(anime.get("tmdb_rating") or anime.get("score_10") or "N/A"))
+        runtime = html.escape(str(anime.get("runtime") or anime.get("duration") or 24))
+        year = html.escape(str(anime.get("year") or "N/A"))
+        status = html.escape(str(anime.get("status") or "COMPLETED"))
+        rated = html.escape(str(anime.get("rated") or "TV-14"))
+        studio = html.escape(str(anime.get("studio") or "Unknown Studio"))
+        episodes = html.escape(str(anime.get("episodes") or "Ongoing"))
+        genres = html.escape(" • ".join((anime.get("genres") or ["Anime"])[:4]))
+        raw_desc = anime.get("description") or ""
+        desc = raw_desc[:210].strip()
+        if len(raw_desc) > 210:
             desc += "..."
-        watermark = template.get("watermark") or "@ToonFlix_Hindi"
+        watermark = html.escape(template.get("watermark") or "@ToonFlix_Hindi")
 
         lines = [
             f"<b>🎬 {sc(title)}</b>",
         ]
-        if romaji and romaji.lower() != (anime.get("title") or "").lower():
+        if romaji and romaji.lower() != title.lower():
             lines.append(f"<i>{sc(romaji)}</i>")
         lines.extend([
             "━━━━━━━━━━━━━━━━━━━━━━",
             f"⭐ <b>{sc('RATING')}:</b> <code>{rating}/10</code>  |  🔞 <b>{sc('RATED')}:</b> <code>{sc(rated)}</code>",
             f"📅 <b>{sc('YEAR')}:</b> <code>{year}</code>  |  📌 <b>{sc('STATUS')}:</b> <code>{sc(status)}</code>",
-            f"🎞 <b>{sc('EDITION')}:</b> <code>{sc(season_lbl)}</code>  |  📺 <b>{sc('EPISODES')}:</b> <code>{episodes}</code>",
-            f"⏱ <b>{sc('RUNTIME')}:</b> <code>{runtime}m</code>  |  🔊 <b>{sc('AUDIO')}:</b> <code>{sc(lang)}</code>",
+            f"🎞 <b>{sc('EDITION')}:</b> <code>{sc(html.escape(season_lbl))}</code>  |  📺 <b>{sc('EPISODES')}:</b> <code>{episodes}</code>",
+            f"⏱ <b>{sc('RUNTIME')}:</b> <code>{runtime}m</code>  |  🔊 <b>{sc('AUDIO')}:</b> <code>{sc(html.escape(lang))}</code>",
             f"🏢 <b>{sc('STUDIO')}:</b> <code>{sc(studio)}</code>",
             f"🏷 <b>{sc('GENRES')}:</b> {sc(genres)}",
             "",
             f"📝 <b>{sc('SYNOPSIS')}:</b>",
             f"<blockquote>{html.escape(sc(desc))}</blockquote>",
             "",
-            f"⚡ <b>{sc('POWERED BY')} {html.escape(watermark)}</b>",
+            f"⚡ <b>{sc('POWERED BY')} {watermark}</b>",
         ])
-        return "\n".join(lines)
+        caption = "\n".join(lines)
+        if len(caption) > 1000:
+            # Trim synopsis safely to stay under Telegram's 1024-char photo caption limit.
+            lines[-4] = f"<blockquote>{html.escape(sc(desc[:100]))}...</blockquote>"
+            caption = "\n".join(lines)
+        return caption
 
     def _template_text_and_kb(self, user_id: int) -> tuple:
         tpl = self.storage.get_template(user_id)
@@ -376,106 +386,166 @@ class AnimeBotApp:
         template = self.storage.get_template(user_id)
         title = anime.get("title") or "Anime"
 
-        # Step 1: AniList verification
-        await self.tg.edit_message_text(
-            chat_id,
-            message_id,
-            self._build_process_message(
-                title,
+        try:
+            # Step 1: AniList verification
+            await self.tg.edit_message_text(
+                chat_id,
+                message_id,
+                self._build_process_message(
+                    title,
+                    template,
+                    step=1,
+                    status_line="FETCHING ANILIST METADATA & SYNOPSIS...",
+                    extras=[
+                        f"✓ FORMAT: {anime.get('format')} • YEAR: {anime.get('year') or 'N/A'}",
+                        "⋯ MATCHING TMDB OFFICIAL ASSETS NEXT",
+                    ],
+                ),
+            )
+
+            # Step 2: TMDB Match
+            await self.tg.edit_message_text(
+                chat_id,
+                message_id,
+                self._build_process_message(
+                    title,
+                    template,
+                    step=2,
+                    status_line="MATCHING TMDB OFFICIAL LOGO, BACKDROP & CONTENT RATING...",
+                    extras=[
+                        "✓ ANILIST METADATA LOADED",
+                        "⋯ QUERYING TMDB /SEARCH & /IMAGES",
+                    ],
+                ),
+            )
+
+            tmdb_data = await self.tmdb.match_anime(anime)
+            merged = dict(anime)
+            merged.update({k: v for k, v in tmdb_data.items() if v is not None})
+
+            logo_found = "YES (OFFICIAL PNG)" if (merged.get("logo_url") and template.get("use_tmdb_logo", True)) else "FALLBACK TYPOGRAPHY"
+            rating_found = merged.get("tmdb_rating") or merged.get("score_10") or "N/A"
+
+            # Step 3: Downloading HD assets
+            await self.tg.edit_message_text(
+                chat_id,
+                message_id,
+                self._build_process_message(
+                    title,
+                    template,
+                    step=3,
+                    status_line="DOWNLOADING HD POSTER, BACKDROP & TITLE LOGO...",
+                    extras=[
+                        f"✓ TMDB MATCH: #{merged.get('tmdb_id') or 'N/A'} • RATING: {rating_found}",
+                        f"✓ TITLE LOGO: {logo_found}",
+                    ],
+                ),
+            )
+
+            poster_url = merged.get("poster_url") or merged.get("tmdb_poster_url")
+            backdrop_url = merged.get("backdrop_url") or merged.get("banner_url") or poster_url
+            logo_url = merged.get("logo_url") if template.get("use_tmdb_logo", True) else None
+
+            poster_img, backdrop_img, logo_img = await asyncio.gather(
+                fetch_image(poster_url),
+                fetch_image(backdrop_url),
+                fetch_image(logo_url),
+            )
+
+            # Step 4: Rendering 1920x1080 Thumbnail
+            await self.tg.edit_message_text(
+                chat_id,
+                message_id,
+                self._build_process_message(
+                    title,
+                    template,
+                    step=4,
+                    status_line="RENDERING 1920x1080 TEMPLATE THUMBNAIL & GLOW EFFECTS...",
+                    extras=[
+                        "✓ HD IMAGES LOADED",
+                        "⋯ COMPOSITING TILTED POSTER, GLASS BAR & CTA BUTTON",
+                    ],
+                ),
+            )
+
+            job_id = uuid.uuid4().hex[:8]
+            thumb_path = Config.OUTPUT_DIR / f"thumb_{job_id}.jpg"
+            info_path = Config.OUTPUT_DIR / f"infocard_{job_id}.jpg"
+
+            await asyncio.to_thread(
+                render_thumbnail,
+                merged,
                 template,
-                step=1,
-                status_line="FETCHING ANILIST METADATA & SYNOPSIS...",
-                extras=[
-                    f"✓ FORMAT: {anime.get('format')} • YEAR: {anime.get('year') or 'N/A'}",
-                    "⋯ MATCHING TMDB OFFICIAL ASSETS NEXT",
-                ],
-            ),
-        )
+                poster_img,
+                backdrop_img,
+                logo_img,
+                thumb_path,
+                season_override,
+                language_override,
+            )
 
-        # Step 2: TMDB Match
-        await self.tg.edit_message_text(
-            chat_id,
-            message_id,
-            self._build_process_message(
-                title,
-                template,
-                step=2,
-                status_line="MATCHING TMDB OFFICIAL LOGO, BACKDROP & CONTENT RATING...",
-                extras=[
-                    "✓ ANILIST METADATA LOADED",
-                    "⋯ QUERYING TMDB /SEARCH & /IMAGES",
-                ],
-            ),
-        )
+            # Step 5: Rendering Designer Information Card
+            show_info_card = bool(template.get("show_info_card", True))
+            if show_info_card:
+                await self.tg.edit_message_text(
+                    chat_id,
+                    message_id,
+                    self._build_process_message(
+                        title,
+                        template,
+                        step=5,
+                        status_line="CREATING 1200x1500 DESIGNER INFORMATION CARD...",
+                        extras=[
+                            "✓ 1920x1080 THUMBNAIL READY",
+                            "⋯ BUILDING BENTO-GRID DESIGNER INFO CARD",
+                        ],
+                    ),
+                )
+                await asyncio.to_thread(
+                    render_info_card,
+                    merged,
+                    template,
+                    poster_img,
+                    backdrop_img,
+                    logo_img,
+                    info_path,
+                    season_override,
+                    language_override,
+                )
 
-        tmdb_data = await self.tmdb.match_anime(anime)
-        merged = dict(anime)
-        merged.update({k: v for k, v in tmdb_data.items() if v is not None})
+            # Release image buffers immediately to keep RAM low on free-tier hosting.
+            del poster_img, backdrop_img, logo_img
+            gc.collect()
 
-        logo_found = "YES (OFFICIAL PNG)" if (merged.get("logo_url") and template.get("use_tmdb_logo", True)) else "FALLBACK TYPOGRAPHY"
-        rating_found = merged.get("tmdb_rating") or merged.get("score_10") or "N/A"
+            tpl_lang = (template.get("language_override") or "AUTO").strip()
+            final_lang = language_override or (tpl_lang if tpl_lang.upper() != "AUTO" else (merged.get("language") or "Japanese"))
+            final_season = season_override or (
+                "MOVIE" if merged.get("format") == "MOVIE"
+                else (f"SEASON {merged['season_number']}" if merged.get("season_number") else "SEASON 1")
+            )
+            post_caption = self.build_post_caption(merged, template, final_lang, final_season)
 
-        # Step 3: Downloading HD assets
-        await self.tg.edit_message_text(
-            chat_id,
-            message_id,
-            self._build_process_message(
-                title,
-                template,
-                step=3,
-                status_line="DOWNLOADING HD POSTER, BACKDROP & TITLE LOGO...",
-                extras=[
-                    f"✓ TMDB MATCH: #{merged.get('tmdb_id') or 'N/A'} • RATING: {rating_found}",
-                    f"✓ TITLE LOGO: {logo_found}",
-                ],
-            ),
-        )
+            self.job_cache[job_id] = {
+                "user_id": user_id,
+                "anime": merged,
+                "thumb_path": thumb_path,
+                "info_path": info_path if show_info_card else None,
+                "post_caption": post_caption,
+                "season_override": season_override,
+                "language_override": language_override,
+                "created_at": time.time(),
+            }
+            if len(self.job_cache) > 50:
+                oldest = sorted(self.job_cache.items(), key=lambda kv: kv[1]["created_at"])[:20]
+                for k, old_job in oldest:
+                    self.job_cache.pop(k, None)
+                    for p in (old_job.get("thumb_path"), old_job.get("info_path")):
+                        if isinstance(p, Path) and p.exists():
+                            p.unlink(missing_ok=True)
 
-        poster_url = merged.get("poster_url") or merged.get("tmdb_poster_url")
-        backdrop_url = merged.get("backdrop_url") or merged.get("banner_url") or poster_url
-        logo_url = merged.get("logo_url") if template.get("use_tmdb_logo", True) else None
+            self.storage.increment_stat("generated_count")
 
-        poster_img, backdrop_img, logo_img = await asyncio.gather(
-            fetch_image(poster_url),
-            fetch_image(backdrop_url),
-            fetch_image(logo_url),
-        )
-
-        # Step 4: Rendering 1920x1080 Thumbnail
-        await self.tg.edit_message_text(
-            chat_id,
-            message_id,
-            self._build_process_message(
-                title,
-                template,
-                step=4,
-                status_line="RENDERING 1920x1080 TEMPLATE THUMBNAIL & GLOW EFFECTS...",
-                extras=[
-                    "✓ HD IMAGES LOADED",
-                    "⋯ COMPOSITING TILTED POSTER, GLASS BAR & CTA BUTTON",
-                ],
-            ),
-        )
-
-        job_id = uuid.uuid4().hex[:8]
-        thumb_path = Config.OUTPUT_DIR / f"thumb_{job_id}.jpg"
-        info_path = Config.OUTPUT_DIR / f"infocard_{job_id}.jpg"
-
-        await asyncio.to_thread(
-            render_thumbnail,
-            merged,
-            template,
-            poster_img,
-            backdrop_img,
-            logo_img,
-            thumb_path,
-            season_override,
-            language_override,
-        )
-
-        # Step 5: Rendering Designer Information Card
-        show_info_card = bool(template.get("show_info_card", True))
-        if show_info_card:
+            # Complete status message and deliver final outputs.
             await self.tg.edit_message_text(
                 chat_id,
                 message_id,
@@ -483,101 +553,58 @@ class AnimeBotApp:
                     title,
                     template,
                     step=5,
-                    status_line="CREATING 1200x1500 DESIGNER INFORMATION CARD...",
+                    status_line="COMPLETED! SENDING THUMBNAIL & DESIGNER INFORMATION CARD...",
                     extras=[
-                        "✓ 1920x1080 THUMBNAIL READY",
-                        "⋯ BUILDING BENTO-GRID DESIGNER INFO CARD",
+                        "✓ 1920x1080 THUMBNAIL GENERATED",
+                        "✓ DESIGNER INFO CARD & SMALL-CAPS POST READY" if show_info_card else "✓ SMALL-CAPS POST READY",
                     ],
                 ),
             )
-            await asyncio.to_thread(
-                render_info_card,
-                merged,
-                template,
-                poster_img,
-                backdrop_img,
-                logo_img,
-                info_path,
-                season_override,
-                language_override,
-            )
 
-        tpl_lang = (template.get("language_override") or "AUTO").strip()
-        final_lang = language_override or (tpl_lang if tpl_lang.upper() != "AUTO" else (merged.get("language") or "Japanese"))
-        final_season = season_override or (
-            "MOVIE" if merged.get("format") == "MOVIE"
-            else (f"SEASON {merged['season_number']}" if merged.get("season_number") else "SEASON 1")
-        )
-        post_caption = self.build_post_caption(merged, template, final_lang, final_season)
-
-        self.job_cache[job_id] = {
-            "user_id": user_id,
-            "anime": merged,
-            "thumb_path": thumb_path,
-            "info_path": info_path if show_info_card else None,
-            "post_caption": post_caption,
-            "season_override": season_override,
-            "language_override": language_override,
-            "created_at": time.time(),
-        }
-        if len(self.job_cache) > 50:
-            oldest = sorted(self.job_cache.items(), key=lambda kv: kv[1]["created_at"])[:20]
-            for k, old_job in oldest:
-                self.job_cache.pop(k, None)
-                for p in (old_job.get("thumb_path"), old_job.get("info_path")):
-                    if isinstance(p, Path) and p.exists():
-                        p.unlink(missing_ok=True)
-
-        self.storage.increment_stat("generated_count")
-
-        # Complete status message and deliver final outputs.
-        await self.tg.edit_message_text(
-            chat_id,
-            message_id,
-            self._build_process_message(
-                title,
-                template,
-                step=5,
-                status_line="COMPLETED! SENDING THUMBNAIL & DESIGNER INFORMATION CARD...",
-                extras=[
-                    "✓ 1920x1080 THUMBNAIL GENERATED",
-                    "✓ DESIGNER INFO CARD & SMALL-CAPS POST READY" if show_info_card else "✓ SMALL-CAPS POST READY",
+            action_rows = [
+                [
+                    {"text": f"📢 {sc('PUBLISH TO CHANNEL')}", "callback_data": f"pub:thumb:{job_id}"},
+                    {"text": f"🪪 {sc('PUBLISH + INFO CARD')}", "callback_data": f"pub:both:{job_id}"},
                 ],
-            ),
-        )
+                [
+                    {"text": f"✏️ {sc('EDIT SEASON')}", "callback_data": f"jedit:season:{job_id}"},
+                    {"text": f"🌐 {sc('EDIT AUDIO/LANG')}", "callback_data": f"jedit:lang:{job_id}"},
+                ],
+                [
+                    {"text": f"📁 {sc('HD FILE')}", "callback_data": f"hd:{job_id}"},
+                    {"text": f"🎨 {sc('TEMPLATE')}", "callback_data": "tpl:open"},
+                ],
+            ]
 
-        action_rows = [
-            [
-                {"text": f"📢 {sc('PUBLISH TO CHANNEL')}", "callback_data": f"pub:thumb:{job_id}"},
-                {"text": f"🪪 {sc('PUBLISH + INFO CARD')}", "callback_data": f"pub:both:{job_id}"},
-            ],
-            [
-                {"text": f"✏️ {sc('EDIT SEASON')}", "callback_data": f"jedit:season:{job_id}"},
-                {"text": f"🌐 {sc('EDIT AUDIO/LANG')}", "callback_data": f"jedit:lang:{job_id}"},
-            ],
-            [
-                {"text": f"📁 {sc('HD FILE')}", "callback_data": f"hd:{job_id}"},
-                {"text": f"🎨 {sc('TEMPLATE')}", "callback_data": "tpl:open"},
-            ],
-        ]
-
-        await self.tg.send_photo(
-            chat_id,
-            thumb_path,
-            caption=post_caption,
-            reply_markup={"inline_keyboard": action_rows},
-        )
-
-        if show_info_card and info_path.exists():
-            card_caption = (
-                f"<b>🪪 {sc('DESIGNER INFORMATION CARD')}</b>\n"
-                f"━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"🎬 <b>{sc(title)}</b>\n"
-                f"📐 <code>1200x1500 HD</code>  •  🏷 <code>{html.escape(template.get('watermark', '@ToonFlix_Hindi'))}</code>"
+            await self.tg.send_photo(
+                chat_id,
+                thumb_path,
+                caption=post_caption,
+                reply_markup={"inline_keyboard": action_rows},
             )
-            await self.tg.send_photo(chat_id, info_path, caption=card_caption)
 
-        await self.tg.delete_message(chat_id, message_id)
+            if show_info_card and info_path.exists():
+                card_caption = (
+                    f"<b>🪪 {sc('DESIGNER INFORMATION CARD')}</b>\n"
+                    f"━━━━━━━━━━━━━━━━━━━━━━\n"
+                    f"🎬 <b>{sc(html.escape(title))}</b>\n"
+                    f"📐 <code>1200x1500 HD</code>  •  🏷 <code>{html.escape(template.get('watermark', '@ToonFlix_Hindi'))}</code>"
+                )
+                await self.tg.send_photo(chat_id, info_path, caption=card_caption)
+
+            await self.tg.delete_message(chat_id, message_id)
+        except Exception as exc:
+            logger.exception("Generation pipeline failed for %s: %s", title, exc)
+            err_msg = html.escape(str(exc) or exc.__class__.__name__)
+            try:
+                await self.tg.edit_message_text(
+                    chat_id,
+                    message_id,
+                    f"❌ <b>{sc('GENERATION FAILED')}:</b> <code>{err_msg}</code>\n"
+                    f"<i>{sc('PLEASE TRY AGAIN OR SEARCH ANOTHER TITLE.')}</i>",
+                )
+            except Exception:
+                pass
 
     # ------------------------------------------------------------------
     # Callbacks & Interactive Edits

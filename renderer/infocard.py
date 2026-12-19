@@ -11,6 +11,7 @@ from renderer.helpers import (
     hex_to_rgb,
     load_font,
     round_corners,
+    safe_alpha_composite,
     wrap_text,
 )
 
@@ -35,7 +36,7 @@ def _draw_glass_box(
         width=3,
     )
     box = box_2x.resize((w, h), Image.Resampling.LANCZOS)
-    canvas.alpha_composite(box, (x, y))
+    safe_alpha_composite(canvas, box, (x, y))
 
 
 def render_info_card(
@@ -100,7 +101,7 @@ def render_info_card(
         rounded = round_corners(fitted, 22)
         shadowed = add_drop_shadow(rounded, offset=(0, 12), blur=22, opacity=185)
         spad = (shadowed.width - poster_w) // 2
-        canvas.alpha_composite(shadowed, (pad_x - spad, hero_y - spad))
+        safe_alpha_composite(canvas, shadowed, (pad_x - spad, hero_y - spad))
         pdraw = ImageDraw.Draw(canvas)
         pdraw.rounded_rectangle(
             (pad_x, hero_y, pad_x + poster_w, hero_y + poster_h),
@@ -134,14 +135,17 @@ def render_info_card(
     if logo_img is not None:
         clean_logo = ensure_light_logo(logo_img)
         lw, lh = clean_logo.size
-        scale = min(info_w / lw, 160 / lh)
-        nw, nh = max(1, int(lw * scale)), max(1, int(lh * scale))
-        resized = clean_logo.resize((nw, nh), Image.Resampling.LANCZOS)
-        shadowed = add_drop_shadow(resized, offset=(0, 4), blur=10, opacity=150)
-        lpad_x = (shadowed.width - nw) // 2
-        lpad_y = (shadowed.height - nh) // 2
-        canvas.alpha_composite(shadowed, (info_x - lpad_x, title_y - lpad_y))
-        after_title_y = title_y + nh + 22
+        if lw > 0 and lh > 0:
+            scale = min(info_w / lw, 160 / lh)
+            nw, nh = max(1, int(lw * scale)), max(1, int(lh * scale))
+            resized = clean_logo.resize((nw, nh), Image.Resampling.LANCZOS)
+            shadowed = add_drop_shadow(resized, offset=(0, 4), blur=10, opacity=150)
+            lpad_x = (shadowed.width - nw) // 2
+            lpad_y = (shadowed.height - nh) // 2
+            safe_alpha_composite(canvas, shadowed, (info_x - lpad_x, title_y - lpad_y))
+            after_title_y = title_y + nh + 22
+        else:
+            after_title_y = title_y + 40
     else:
         tfont = load_font("extrabold", 46)
         tlines = wrap_text(draw, anime.get("title") or "Unknown", tfont, info_w, max_lines=3)

@@ -1,10 +1,10 @@
 import io
 import math
-from pathlib import Path
+import socket
 from typing import List, Optional, Tuple
 
 import aiohttp
-from PIL import Image, ImageChops, ImageDraw, ImageEnhance, ImageFilter, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
 from config import Config
 
@@ -37,6 +37,29 @@ def load_font(weight: str, size: int) -> ImageFont.FreeTypeFont:
     return ImageFont.load_default()
 
 
+def safe_alpha_composite(dst: Image.Image, src: Image.Image, dest: Tuple[int, int] = (0, 0)) -> None:
+    """Safely alpha-composite src onto dst even if dest coordinates are negative or extend outside dst."""
+    dx, dy = int(dest[0]), int(dest[1])
+    sw, sh = src.size
+    dw, dh = dst.size
+
+    src_x0 = max(0, -dx)
+    src_y0 = max(0, -dy)
+    dst_x0 = max(0, dx)
+    dst_y0 = max(0, dy)
+
+    copy_w = min(sw - src_x0, dw - dst_x0)
+    copy_h = min(sh - src_y0, dh - dst_y0)
+    if copy_w <= 0 or copy_h <= 0:
+        return
+
+    patch = src
+    if src_x0 != 0 or src_y0 != 0 or copy_w != sw or copy_h != sh:
+        patch = src.crop((src_x0, src_y0, src_x0 + copy_w, src_y0 + copy_h))
+
+    dst.alpha_composite(patch, (dst_x0, dst_y0))
+
+
 async def fetch_image(
     url: Optional[str],
     session: Optional[aiohttp.ClientSession] = None,
@@ -45,7 +68,10 @@ async def fetch_image(
         return None
     close_after = False
     if session is None or session.closed:
-        session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20))
+        session = aiohttp.ClientSession(
+            connector=aiohttp.TCPConnector(family=socket.AF_INET),
+            timeout=aiohttp.ClientTimeout(total=15, connect=6),
+        )
         close_after = True
 
     try:
@@ -53,8 +79,10 @@ async def fetch_image(
             if resp.status != 200:
                 return None
             raw = await resp.read()
-            img = Image.open(io.BytesIO(raw))
-            return img.convert("RGBA")
+            img = Image.open(io.BytesIO(raw)).convert("RGBA")
+            if max(img.size) > 1400:
+                img.thumbnail((1400, 1400), Image.Resampling.LANCZOS)
+            return img
     except Exception:
         return None
     finally:
@@ -91,28 +119,29 @@ def round_corners(img: Image.Image, radius: int) -> Image.Image:
 def ensure_light_logo(logo: Image.Image) -> Image.Image:
     """If a transparent PNG logo is dark-inked, convert dark pixels to bright white while keeping alpha."""
     rgba = logo.convert("RGBA")
-    # Crop transparent margins first.
     bbox = rgba.getbbox()
     if bbox:
         rgba = rgba.crop(bbox)
 
-    pixels = rgba.getdata()
+    # Sample a tiny 64x64 preview so luminance check runs in <1ms regardless of logo size.
+    sample = rgba.copy()
+    sample.thumbnail((64, 64), Image.Resampling.BILINEAR)
     lum_sum = 0.0
     opaque_count = 0
-    for r, g, b, a in pixels:
+    for r, g, b, a in sample.getdata():
         if a > 80:
             lum_sum += 0.299 * r + 0.587 * g + 0.114 * b
             opaque_count += 1
 
     if opaque_count > 0 and (lum_sum / opaque_count) < 115:
-        r_ch, g_ch, b_ch, a_ch = rgba.split()
+        a_ch = rgba.getchannel("A")
         white = Image.new("RGBA", rgba.size, (248, 250, 252, 255))
         white.putalpha(a_ch)
         return white
     return rgba
 
 
-def add_drop_shadow(img: Image.Image, offset: Tuple[int, int] = (0, 8), blur: int = 16, opacity: int = 160) -> Image.Image:
+def add_drop_shadow(img: Image.Image, offset: Tuple[int, int] = (0, 8), blur: int = 14, opacity: int = 160) -> Image.Image:
     w, h = img.size
     pad = blur * 2 + max(abs(offset[0]), abs(offset[1]))
     canvas = Image.new("RGBA", (w + pad * 2, h + pad * 2), (0, 0, 0, 0))
@@ -122,7 +151,7 @@ def add_drop_shadow(img: Image.Image, offset: Tuple[int, int] = (0, 8), blur: in
     shadow.putalpha(shadow_alpha)
     canvas.paste(shadow, (pad + offset[0], pad + offset[1]))
     canvas = canvas.filter(ImageFilter.GaussianBlur(blur))
-    canvas.alpha_composite(img, (pad, pad))
+    safe_alpha_composite(canvas, img, (pad, pad))
     return canvas
 
 
@@ -138,7 +167,7 @@ def wrap_text(
         return []
     lines: List[str] = []
     current = ""
-    for idx, word in enumerate(words):
+    for word in words:
         candidate = f"{current} {word}".strip()
         bbox = draw.textbbox((0, 0), candidate, font=font)
         if bbox[2] - bbox[0] <= max_width:
@@ -151,7 +180,6 @@ def wrap_text(
                 lines.append(word)
                 current = ""
             if len(lines) == max_lines:
-                # Truncate last line neatly with ellipsis.
                 last = lines[-1]
                 while last:
                     test = last + "..."
@@ -228,7 +256,6 @@ def draw_pill(
     th = tb[3] - tb[1]
     width = tw + pad_x * 2
 
-    # Supersample 2x for ultra-crisp pill edges.
     pill_2x = Image.new("RGBA", (width * 2, height * 2), (0, 0, 0, 0))
     pdraw = ImageDraw.Draw(pill_2x)
     pdraw.rounded_rectangle(
@@ -239,7 +266,7 @@ def draw_pill(
         width=border_width * 2 if border_color else 0,
     )
     pill = pill_2x.resize((width, height), Image.Resampling.LANCZOS)
-    canvas.alpha_composite(pill, (x, y))
+    safe_alpha_composite(canvas, pill, (x, y))
 
     tdraw = ImageDraw.Draw(canvas)
     tx = x + (width - tw) // 2 - tb[0]
@@ -256,57 +283,53 @@ def create_tilted_glow_poster(
     radius: int = 26,
     tilt_deg: float = -3.4,
 ) -> Image.Image:
-    """Build a 2x supersampled rounded poster with neon outer glow, border, shadow, and subtle tilt."""
+    """Build a lightweight anti-aliased rounded poster with neon outer glow, border, shadow, and tilt."""
     accent_rgb = hex_to_rgb(accent_hex)
-    scale = 2
-    pw, ph = target_w * scale, target_h * scale
-    prad = radius * scale
-    pad = 90 * scale
+    pad = 64
 
-    fitted = fit_cover(poster_img, pw, ph)
-    rounded = round_corners(fitted, prad)
+    fitted = fit_cover(poster_img, target_w, target_h)
+    rounded = round_corners(fitted, radius)
 
-    card_w = pw + pad * 2
-    card_h = ph + pad * 2
+    card_w = target_w + pad * 2
+    card_h = target_h + pad * 2
     card = Image.new("RGBA", (card_w, card_h), (0, 0, 0, 0))
 
     # Dark drop shadow behind poster.
     shadow_layer = Image.new("RGBA", (card_w, card_h), (0, 0, 0, 0))
     sdraw = ImageDraw.Draw(shadow_layer)
     sdraw.rounded_rectangle(
-        (pad - 6, pad + 18, pad + pw + 6, pad + ph + 28),
-        radius=prad,
-        fill=(0, 0, 0, 210),
+        (pad - 4, pad + 14, pad + target_w + 4, pad + target_h + 22),
+        radius=radius,
+        fill=(0, 0, 0, 200),
     )
-    shadow_layer = shadow_layer.filter(ImageFilter.GaussianBlur(28 * scale))
+    shadow_layer = shadow_layer.filter(ImageFilter.GaussianBlur(22))
     card.alpha_composite(shadow_layer)
 
     # Outer neon glow passes.
-    for blur_r, alpha_v in ((26 * scale, 115), (10 * scale, 165)):
+    for blur_r, alpha_v in ((22, 120), (8, 175)):
         glow = Image.new("RGBA", (card_w, card_h), (0, 0, 0, 0))
         gdraw = ImageDraw.Draw(glow)
         gdraw.rounded_rectangle(
-            (pad - 4, pad - 4, pad + pw + 4, pad + ph + 4),
-            radius=prad + 4,
+            (pad - 3, pad - 3, pad + target_w + 3, pad + target_h + 3),
+            radius=radius + 3,
             outline=(*accent_rgb, alpha_v),
-            width=12 * scale,
+            width=10,
         )
         glow = glow.filter(ImageFilter.GaussianBlur(blur_r))
         card.alpha_composite(glow)
 
-    # Paste rounded poster.
+    # Paste rounded poster and draw crisp 2x anti-aliased border.
     card.alpha_composite(rounded, (pad, pad))
 
-    # Crisp neon border frame.
-    bdraw = ImageDraw.Draw(card)
+    border_2x = Image.new("RGBA", (target_w * 2, target_h * 2), (0, 0, 0, 0))
+    bdraw = ImageDraw.Draw(border_2x)
     bdraw.rounded_rectangle(
-        (pad, pad, pad + pw - 1, pad + ph - 1),
-        radius=prad,
-        outline=(*accent_rgb, 245),
-        width=5 * scale,
+        (0, 0, target_w * 2 - 1, target_h * 2 - 1),
+        radius=radius * 2,
+        outline=(*accent_rgb, 248),
+        width=9,
     )
+    border = border_2x.resize((target_w, target_h), Image.Resampling.LANCZOS)
+    card.alpha_composite(border, (pad, pad))
 
-    # Rotate and downsample cleanly.
-    rotated = card.rotate(tilt_deg, resample=Image.Resampling.BICUBIC, expand=True)
-    final_size = (rotated.width // scale, rotated.height // scale)
-    return rotated.resize(final_size, Image.Resampling.LANCZOS)
+    return card.rotate(tilt_deg, resample=Image.Resampling.BICUBIC, expand=True)
